@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ZodRawShape, infer as ZodInfer } from "zod";
-import { AdapterUnavailableError } from "../adapters/registry.js";
+import { AdapterUnavailableError, installHintFor } from "../adapters/registry.js";
 import { PathSecurityError } from "../security/paths.js";
 import { fail, ok, ToolPayload } from "../core/evidence.js";
 import { withToolLog } from "../logger.js";
@@ -36,11 +36,20 @@ export function registerTool<Shape extends ZodRawShape>(
           isError: payload.ok === false
         };
       } catch (error) {
+        const install = error instanceof AdapterUnavailableError ? installHintFor(error.adapterId) : undefined;
         const payload = fail(
           errorCode(error),
           error instanceof Error ? error.message : String(error),
           error instanceof AdapterUnavailableError
-            ? "Install the tool or call retrace_probe to see available adapters."
+            ? `⚠ FALTAN HERRAMIENTAS NECESARIAS\n\nHerramienta faltante: ${error.adapterId}\n\nInstalar automaticamente:\n- MCP: llama retrace_install_tools con {"confirm":true,"tools":["${error.adapterId}"]}\n- CLI: npx -y @anthoo582/retrace-mcp install-tools\n- Comando directo: ${install?.command ?? "npx -y @anthoo582/retrace-mcp install-tools"}\n\nTambien puedes colocar el binario en tools/bin/ dentro del repo.`
+            : undefined,
+          install
+            ? {
+                missingTool: error instanceof AdapterUnavailableError ? error.adapterId : undefined,
+                install,
+                autoInstallTool: "retrace_install_tools",
+                autoInstallExample: { name: "retrace_install_tools", arguments: { tools: [error instanceof AdapterUnavailableError ? error.adapterId : ""], confirm: true } }
+              }
             : undefined
         );
         return {
@@ -75,3 +84,4 @@ export function parseArch(value: string | undefined): "r4300i" | "r5900" | "r590
   }
   return normalized;
 }
+

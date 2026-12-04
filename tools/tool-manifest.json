@@ -1,0 +1,28 @@
+{
+  "name": "retrace-tools",
+  "note": "Herramientas externas para Retrace. Retrace busca primero en ./tools/bin. Usa scripts/install-tools.mjs para instalar.",
+  "localBin": "tools/bin",
+  "python": {
+    "packages": [
+      { "name": "capstone", "version": "latest", "requiredFor": ["mips_disassemble", "mips_analyze_function", "mips_reconstruct_function"] },
+      { "name": "pyelftools", "version": "latest", "requiredFor": ["sidecar python ELF analysis"] }
+    ],
+    "installCommand": "python -m pip install --upgrade capstone pyelftools"
+  },
+  "tools": [
+    { "id": "git", "latest": "latest", "required": false, "install": { "windows": "winget install Git.Git", "linux": "sudo apt-get install -y git", "macos": "brew install git" } },
+    { "id": "python", "latest": "3.12+", "required": true, "install": { "windows": "winget install Python.Python.3.12", "linux": "sudo apt-get install -y python3 python3-pip", "macos": "brew install python" } },
+    { "id": "capstone", "latest": "latest (pip)", "required": true, "install": { "all": "python -m pip install --upgrade capstone" } },
+    { "id": "pyelftools", "latest": "latest (pip)", "required": true, "install": { "all": "python -m pip install --upgrade pyelftools" } },
+    { "id": "radare2", "latest": "latest", "required": false, "install": { "windows": "winget install Radare.Radare2", "linux": "sudo apt-get install -y radare2", "macos": "brew install radare2" } },
+    { "id": "rizin", "latest": "latest", "required": false, "install": { "windows": "winget install Rizin.Rizin", "linux": "sudo apt-get install -y rizin", "macos": "brew install rizin" } },
+    { "id": "ghidra", "latest": "latest", "required": false, "install": { "windows": "winget install NSA.Ghidra", "manual": "https://github.com/NationalSecurityAgency/ghidra/releases" } },
+    { "id": "binutils", "latest": "latest", "required": false, "provides": ["readelf","objdump","objcopy","nm","strings"], "install": { "windows": "MSYS2: pacman -S mingw-w64-ucrt-x86_64-binutils", "linux": "sudo apt-get install -y binutils-mips-linux-gnu binutils", "macos": "brew install binutils" } },
+    { "id": "7zip", "latest": "latest", "required": false, "provides": ["7z"], "install": { "windows": "winget install 7zip.7zip", "linux": "sudo apt-get install -y p7zip-full", "macos": "brew install sevenzip" } },
+    { "id": "pcsx2", "latest": "latest", "required": false, "install": { "windows": "winget install PCSX2Team.PCSX2", "manual": "https://pcsx2.net/downloads" } },
+    { "id": "ps2dev", "latest": "latest", "required": false, "provides": ["ps2-gcc","ps2-objdump","ps2client","ps2-packer"], "install": { "manual": "https://github.com/ps2dev/ps2dev (latest toolchain)" } },
+    { "id": "n64recomp", "latest": "latest", "required": false, "install": { "manual": "https://github.com/N64Recomp/N64Recomp/releases -> colocar en tools/bin" } },
+    { "id": "RSPRecomp", "latest": "latest", "required": false, "install": { "manual": "https://github.com/N64Recomp/RSPRecomp/releases -> colocar en tools/bin" } },
+    { "id": "objdiff", "latest": "latest", "required": false, "install": { "manual": "https://github.com/encounter/objdiff/releases -> colocar en tools/bin" } }
+  ]
+}

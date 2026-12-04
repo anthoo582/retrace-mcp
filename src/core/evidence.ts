@@ -14,7 +14,7 @@ export type Evidence = {
 export type ToolPayload = {
   ok: boolean;
   data?: unknown;
-  error?: { code: string; message: string; hint?: string };
+  error?: { code: string; message: string; hint?: string; details?: unknown };
   evidence?: Evidence[];
   warnings?: string[];
 };
@@ -26,9 +26,10 @@ export function ok(data: unknown, evidence?: Evidence[], warnings?: string[]): T
   return payload;
 }
 
-export function fail(code: string, message: string, hint?: string): ToolPayload {
+export function fail(code: string, message: string, hint?: string, details?: unknown): ToolPayload {
   const payload: ToolPayload = { ok: false, error: { code, message } };
   if (hint) payload.error!.hint = hint;
+  if (details !== undefined) payload.error!.details = details;
   return payload;
 }
 

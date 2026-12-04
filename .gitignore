@@ -16,3 +16,8 @@ research_notes/
 .env.*
 tests/fixtures/generated/
 pytest-of-Pixel/
+
+# bundled tool binaries (downloaded locally)
+tools/bin/*
+!tools/bin/.gitkeep
+.retrace-tools/

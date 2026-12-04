@@ -23,7 +23,8 @@
   ],
   "type": "module",
   "bin": {
-    "retrace-mcp": "dist/index.js"
+    "retrace-mcp": "dist/index.js",
+    "retrace": "dist/index.js"
   },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -40,7 +41,10 @@
     "dist",
     "src/mips/py",
     "skills",
-    "docs"
+    "docs",
+    "scripts/install-tools.mjs",
+    "tools/tool-manifest.json",
+    "tools/README.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -71,3 +75,4 @@
     "vitest": "^5.1.0"
   }
 }
+

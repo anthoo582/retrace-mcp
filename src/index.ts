@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { registerSystemTools } from "./tools/system.js";
@@ -24,7 +27,28 @@ import { logger } from "./logger.js";
 import { config } from "./config.js";
 import { VERSION } from "./version.js";
 
+function runInstallToolsCli(): number {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const script = path.resolve(here, "..", "scripts", "install-tools.mjs");
+  const args = process.argv.slice(3);
+  const r = spawnSync(process.execPath, [script, ...args], { stdio: "inherit" });
+  return r.status ?? 1;
+}
+
 async function main(): Promise<void> {
+  const sub = process.argv[2];
+  if (sub === "install-tools" || sub === "install" || sub === "setup") {
+    process.exit(runInstallToolsCli());
+  }
+  if (sub === "--version" || sub === "-v") {
+    console.log(VERSION);
+    return;
+  }
+  if (sub === "--help" || sub === "-h") {
+    console.log(`retrace-mcp v${VERSION}\n\nUso:\n  retrace-mcp                 Inicia servidor MCP (stdio)\n  retrace-mcp install-tools   Instala herramientas externas (auto)\n  retrace-mcp --version\n\nInstalacion:\n  npx -y @anthoo582/retrace-mcp\n  npm i -g @anthoo582/retrace-mcp`);
+    return;
+  }
+
   const server = new McpServer({
     name: "retrace-mcp",
     version: VERSION
@@ -73,4 +97,3 @@ main().catch((error) => {
   console.error("Fatal error starting Retrace MCP:", error);
   process.exit(1);
 });
-

@@ -3,7 +3,7 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "retrace-mcp"
+name = "retrace-mcp-py"
 version = "1.0.0"
 description = "N64 / PS2 Reverse Engineering MCP: servidor Model Context Protocol para analizar ROMs de Nintendo 64, ejecutables ELF de PlayStation 2, ensamblador MIPS (R4300i / R5900), memoria, gráficos y audio."
 readme = "README.md"
@@ -46,7 +46,7 @@ http = ["uvicorn>=0.30", "starlette>=0.37"]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.5"]
 
 [project.scripts]
-retrace-mcp = "retrace_mcp.__main__:main"
+retrace-mcp-py = "retrace_mcp.__main__:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/retrace_mcp"]
@@ -56,5 +56,6 @@ line-length = 100
 target-version = "py310"
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests/python"]
+pythonpath = ["src"]
 asyncio_mode = "auto"

@@ -1,4 +1,6 @@
-"""Ensamblado y arranque del servidor MCP."""
+"""LEGACY/SIDECAR: servidor MCP Python alternativo. El servidor principal es el MCP TypeScript (npm @anthoo582/retrace-mcp / dist/index.js).
+
+Ensamblado y arranque del servidor MCP."""
 
 from __future__ import annotations
 

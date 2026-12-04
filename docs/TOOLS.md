@@ -1,6 +1,6 @@
 # Catálogo de tools (TypeScript)
 
-Este archivo se genera desde el registro efectivo de src/tools. Total: **76 tools**.
+Este archivo se genera desde el registro efectivo de src/tools. Total: **78 tools**.
 Todas devuelven un sobre `{ ok, data|error, evidence }`.
 
 ## audio.js
@@ -57,7 +57,7 @@ Todas devuelven un sobre `{ ok, data|error, evidence }`.
 
 ## port.js
 
-**3 tools:** `binary_translate`, `port_project_plan`, `port_validate_translation`.
+**4 tools:** `binary_translate`, `port_n64_to_ps2_readiness`, `port_project_plan`, `port_validate_translation`.
 
 ## repo.js
 
@@ -73,7 +73,7 @@ Todas devuelven un sobre `{ ok, data|error, evidence }`.
 
 ## system.js
 
-**4 tools:** `retrace_limits`, `retrace_probe`, `retrace_skill_list`, `retrace_skill_read`.
+**5 tools:** `retrace_install_tools`, `retrace_limits`, `retrace_probe`, `retrace_skill_list`, `retrace_skill_read`.
 
 ## variables.js
 

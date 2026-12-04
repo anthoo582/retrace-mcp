@@ -23,8 +23,8 @@ export type TranslationReport = {
   limitations: string[];
 };
 
-const WIDTH_SENSITIVE_OPCODES = new Set([0x18, 0x19, 0x1a, 0x1b, 0x27, 0x2c, 0x2d, 0x37, 0x3c, 0x3f]);
-const UNSUPPORTED_OPCODES = new Set([0x10, 0x11, 0x12, 0x13, 0x1c, 0x1f]);
+const WIDTH_SENSITIVE_OPCODES = new Set([0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x27, 0x2c, 0x2d, 0x37, 0x3c, 0x3f]);
+const UNSUPPORTED_OPCODES = new Set([0x10, 0x11, 0x12, 0x13, 0x1e, 0x1f]); // COP0/1/2/3 style console/peripheral sensitive
 
 function readWord(bytes: Buffer, offset: number, endian: Endian): number {
   return endian === "big" ? bytes.readUInt32BE(offset) : bytes.readUInt32LE(offset);
@@ -45,8 +45,19 @@ function wordStatus(word: number): TranslationWord["status"] {
 }
 
 function reasonFor(word: number, status: TranslationWord["status"]): string | undefined {
-  if (status === "unsupported") return `coprocessor or console-specific opcode 0x${(word >>> 26).toString(16)}`;
-  if (status === "manual_review") return "64-bit load/store or arithmetic width may require ABI and alignment changes";
+  const opcode = word >>> 26;
+  if (status === "unsupported") {
+    const map: Record<number, string> = {
+      0x10: "COP0 (sistema/cache/TLB) - depende de consola",
+      0x11: "COP1 FPU - revisar ABI/formato",
+      0x12: "COP2 (RSP/VU context) - no portable directo",
+      0x13: "COP3 - no portable",
+      0x1e: "LDC2/RSP related - no portable directo",
+      0x1f: "SDC2/RSP related - no portable directo"
+    };
+    return map[opcode] ?? `opcode consola-especifico 0x${opcode.toString(16)}`;
+  }
+  if (status === "manual_review") return "load/store/arith 64-bit o width-sensitive: revisar ABI, alineacion, tamanos y signedness";
   return undefined;
 }
 
@@ -68,8 +79,9 @@ export function translateMipsBinary(
   const output = Buffer.alloc(bytes.length);
   const warnings: string[] = [];
   const limitations = [
-    "This preserves MIPS instruction encodings and changes byte order; it is not a compiler or semantic decompiler.",
-    "Branches, jumps, absolute addresses, ABI conventions, peripherals and runtime calls still require port-specific relocation and review."
+    "Preserva encodings MIPS y cambia endian; NO es recompilador ni prueba semantica.",
+    "Branches/jumps/relocs absolutas, ABI, runtime, periféricos, RSP/RDP, audio y scheduling requieren trabajo manual o pipeline propio.",
+    "Usa esto como ayuda de porting/revision, no como binario final ejecutable."
   ];
   let portable = true;
   for (let offset = 0; offset < bytes.length; offset += 4) {
@@ -86,12 +98,12 @@ export function translateMipsBinary(
       ...(reason ? { reason } : {})
     });
     if (status === "unsupported") portable = false;
-    if (status === "manual_review") warnings.push(`word ${offset / 4}: ${reason}`);
+    if (status === "manual_review" && warnings.length < 200) warnings.push(`word ${offset / 4}: ${reason}`);
   }
   if (!portable && !options.allowUnsupported) {
-    throw new Error("Translation refused: input contains console-specific or coprocessor instructions. Set allowUnsupported=true only to emit a review artifact.");
+    throw new Error("Translation refused: input contiene instrucciones consola-especificas/COP. Usa allowUnsupported=true solo para artefacto de revision.");
   }
-  if (options.allowUnsupported && !portable) warnings.push("Output contains unsupported instructions and must not be executed without manual replacement.");
+  if (options.allowUnsupported && !portable) warnings.push("Output contains unsupported instructions (no portables); NO ejecutar sin reemplazo manual.");
   return {
     source: { platform: options.sourcePlatform, endian: sourceEndian },
     target: { platform: options.targetPlatform, endian: targetEndian },
@@ -108,28 +120,44 @@ export function translateMipsBinary(
 
 export function buildPortPlan(sourcePlatform: PortPlatform, targetPlatform: PortPlatform) {
   const samePlatform = sourcePlatform === targetPlatform;
+  const n64ToPs2 = sourcePlatform === "n64" && targetPlatform === "ps2";
   return {
     sourcePlatform,
     targetPlatform,
     status: samePlatform ? "analysis_only" : "planned",
+    summary: n64ToPs2
+      ? "Plan N64->PS2: extraer evidencia del ROM, mapear CPU/MIPS + runtime, reemplazar RDP/RSP/audio/IO por subsistemas PS2, recompilar/reconstruir, validar por comportamiento."
+      : "Plan de porting generico basado en evidencia.",
     stages: [
-      { id: "inventory", title: "Inventario reproducible", outputs: ["ROM/ELF hashes", "sections", "symbols", "assets"] },
-      { id: "isa", title: "Mapa de ISA y ABI", outputs: ["function matches", "unsupported opcodes", "calling-convention notes"] },
-      { id: "runtime", title: "Sustitución de runtime", outputs: ["memory map", "DMA/IO boundary list", "audio/video service map"] },
-      { id: "assets", title: "Conversión de gráficos y audio", outputs: ["texture/audio conversion manifest", "round-trip checksums"] },
-      { id: "build", title: "Build y pruebas", outputs: ["clean build log", "emulator trace", "equivalence evidence"] }
+      { id: "inventory", title: "Inventario reproducible", outputs: ["ROM/ELF hashes", "sections/symbols/strings", "entrypoint", "code regions", "assets candidatos"] },
+      { id: "isa", title: "Mapa de ISA y ABI", outputs: ["function matches", "unsupported opcodes", "calling-convention notes", "endianness R4300i BE -> R5900 LE"] },
+      { id: "runtime", title: "Sustitución de runtime", outputs: ["memory map", "DMA/IO boundary list", "RDP/RSP/audio/input -> PS2 subsystems", "scheduler/interrupts"] },
+      { id: "assets", title: "Conversión de gráficos y audio", outputs: ["texture/audio conversion manifest", "round-trip checksums", "format mapping"] },
+      { id: "build", title: "Build y pruebas", outputs: ["PS2 project + toolchain", "clean build log", "emulator trace", "equivalence evidence"] }
     ],
+    n64ToPs2Checklist: n64ToPs2 ? [
+      "CPU: R4300i (MIPS III, BE) -> EE R5900 (MIPS III+MMI, LE). Recompilar/reconstruir; no copiar binario crudo.",
+      "Endianness: ROM N64 big-endian -> PS2 little-endian. Convertir datos y revisar structs/campos.",
+      "Memoria: mapear KSEG0/KSEG1/segmentos N64 a layout EE/IOP; revisar alineacion DMA.",
+      "Graficos: RDP display lists/microcode -> GS/GIF/VU (o renderer nuevo). Texturas N64 (CI/TLUT/I4/IA/RGBA) -> formatos PS2.",
+      "RSP: microcode/audio/gfx tasks -> VU0/VU1/IOP segun caso (reimplementacion).",
+      "Audio: secuencias/samples N64 -> AUDSRV/ADPCM PS2 o motor equivalente.",
+      "Input: controlador N64 -> PAD PS2 (mapeo).",
+      "Timing: VI/frames/contador -> VSync/timers PS2.",
+      "Build: usar PS2SDK/toolchain (mips64r5900el-ps2-elf-gcc) y generar ELF.",
+      "Nunca marcar 'portado' sin boot + evidencia runtime."
+    ] : [],
     risks: samePlatform
-      ? ["Source and target are the same console; use this as an analysis checklist only."]
+      ? ["Origen y destino iguales: usar como checklist de analisis."]
       : [
-          "N64 and PS2 have different endian defaults, memory maps, ABI details and graphics/audio runtimes.",
-          "A byte-order conversion cannot port peripherals, scheduler behavior, assets or game logic by itself.",
-          "Only confirmed equivalences with concrete evidence should be promoted to the knowledge graph."
+          "N64 y PS2 difieren en endian, memory map, ABI, periféricos y runtime gráfico/audio.",
+          "Convertir bytes no porta RDP/RSP, DMA, interrupts ni logica de juego.",
+          "Equivalencia 'confirmed' solo con evidencia runtime/tests."
         ],
     stopConditions: [
-      "Do not emit executable output when an unsupported opcode is present.",
-      "Do not mark a function equivalent without runtime or test evidence.",
-      "Keep original binaries immutable and write generated artifacts under a review directory."
+      "No emitir ejecutable final si hay opcodes/paths no soportados sin reemplazo.",
+      "No marcar equivalente sin evidencia concreta.",
+      "No sobrescribir ROM/ELF original; artefactos en directorio de review."
     ]
   };
 }
@@ -149,6 +177,6 @@ export function validateTranslation(hex: string, sourcePlatform: PortPlatform, t
     roundTripExact: backward.translatedHex === clean.toLowerCase(),
     forwardPortable: forward.portable,
     forwardWords: forward.wordCount,
-    notes: ["Round-trip checks encoding preservation only; it does not prove gameplay or runtime equivalence."]
+    notes: ["Round-trip verifica preservacion de encoding/endian; does not prove runtime/gameplay equivalence."]
   };
 }

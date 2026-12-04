@@ -49,16 +49,17 @@ probar.
 
 ---
 
-## Estado
+## Estado real (sin humo)
 
 | Componente | Estado |
 | --- | --- |
-| Servidor MCP TypeScript (`src/index.ts`) | **Implementación de referencia** · 76 tools registradas · transporte stdio · 78 tests Vitest |
+| Servidor MCP TypeScript (`src/index.ts`) | **Implementación de referencia** · 78 tools registradas · transporte stdio · 78 tests Vitest |
 | Python auxiliar (`src/mips/py`) | Bridge Capstone invocado por TypeScript; requiere `RETRACE_PYTHON` con Capstone |
 | Servidor Python alternativo (`src/retrace_mcp`) | Compatibilidad/investigación; no es la instalación MCP principal |
 | Skills de ingeniería (`skills/`) | 23 procedimientos especializados |
 | Diagramas | Fuentes `.drawio` + PNG en [`docs/diagrams`](docs/diagrams) |
-| Decisión de stack | TypeScript es la implementación principal ([ADR-005](docs/coordination/DECISIONS.md)); Python se conserva como sidecar de análisis |
+| Cobertura | **Parcial**: muchas tools son wrappers/análisis estático; flujos E2E N64/PS2 dependen de herramientas externas y fixtures reales |
+| Decisión de stack | TypeScript es la implementación principal; Python se conserva como sidecar de análisis |
 | Diagnóstico | `npm run probe` y la tool `retrace_probe` |
 | Runtimes | Node.js >= 20 y Python >= 3.10 |
 
@@ -121,22 +122,22 @@ disponible, la respuesta lo declara en vez de degradar silenciosamente.
 ## Capacidades y herramientas
 
 <div align="center">
-  <img src="docs/diagrams/tool-map.png" alt="Mapa de capacidades: grupos y 76 herramientas MCP" width="100%" />
+  <img src="docs/diagrams/tool-map.png" alt="Mapa de capacidades: grupos y 78 herramientas MCP" width="100%" />
 </div>
 
 <p align="center"><sub>Fuente editable: <a href="docs/diagrams/tool-map.drawio">tool-map.drawio</a></sub></p>
 
-**76 tools MCP** agrupadas por subsistema:
+**78 tools MCP** agrupadas por subsistema:
 
 | Subsistema | Herramientas | Nº |
 | --- | --- | --- |
-| Sistema | `retrace_probe`, `retrace_skill_list`, `retrace_skill_read`, `retrace_limits` | 4 |
+| Sistema | `retrace_probe`, `retrace_install_tools`, `retrace_skill_list`, `retrace_skill_read`, `retrace_limits` | 5 |
 | Repositorio | `repo_inspect`, `repo_get_architecture`, `repo_search_code`, `repo_find_references`, `repo_find_dependencies`, `repo_get_file_history` | 6 |
 | N64 ROM | `rom_inspect`, `rom_identify_format`, `rom_find_code_regions`, `rom_compare` | 4 |
 | ELF PS2 | `elf_inspect`, `elf_list_sections`, `elf_list_symbols`, `elf_find_function` | 4 |
 | MIPS | `mips_disassemble`, `mips_analyze_function`, `mips_reconstruct_function` | 3 |
 | Comparación N64/PS2 | `compare_functions`, `compare_rank`, `equivalence_record`, `equivalence_list` | 4 |
-| Portabilidad | `port_project_plan`, `binary_translate`, `port_validate_translation` | 3 |
+| Portabilidad | `port_project_plan`, `port_n64_to_ps2_readiness`, `binary_translate`, `port_validate_translation` | 4 |
 | Intake y toolchains | `project_intake`, `rom_validate`, `toolchain_probe` | 3 |
 | Orquestación | `analyze_n64_rom`, `split_rom`, `ghidra_import`, `ghidra_analyze`, `decompile_function`, `recompile_rom`, `diff_function`, `generate_ps2_project`, `create_ps2_project`, `build_ps2`, `run_pcsx2`, `save_finding` | 12 |
 | Autopilot | `project_autopilot`, `project_state` | 2 |
@@ -176,6 +177,13 @@ El catálogo detallado, parámetros y política de escritura viven en
 ---
 
 ## Flujo de portabilidad N64 a PS2
+
+Uso rápido (agente MCP):
+1. `port_n64_to_ps2_readiness` con `romPath` -> te da estado real + herramientas faltantes + plan.
+2. Si falta algo: `retrace_install_tools` con `{"tools":["porting"],"confirm":true}` (o lista específica).
+3. `mips_disassemble` / `mips_analyze_function` sobre regiones/funciones.
+4. `generate_ps2_project` / `create_ps2_project` + `build_ps2` + `run_pcsx2`.
+5. Registrar evidencia con `equivalence_record` (solo si hay prueba runtime/test).
 
 <div align="center">
   <img src="docs/diagrams/port-pipeline.png" alt="Pipeline N64 a PS2: intake, inspección, análisis, traducción y validación" width="100%" />
@@ -228,11 +236,34 @@ escritura exige `RETRACE_ALLOW_WRITE=1` y confirmación explícita.
 ### Requisitos
 
 - **Node.js >= 20** y npm.
-- **Python >= 3.10** con `capstone` y `pyelftools` para el sidecar de análisis.
-- Opcionales: binutils MIPS, radare2, Ghidra, toolchain PS2, PCSX2. Se detectan
-  en runtime y su ausencia no se simula.
+- **Python >= 3.10** (para desensamble MIPS con Capstone).
+- Opcionales: binutils, radare2/rizin, Ghidra, toolchain PS2, PCSX2. Si faltan, Retrace lo reporta y ofrece instalación automática.
 
-### Servidor TypeScript (recomendado)
+### Instalar Retrace (npx / npm)
+
+```bash
+# ejecutar directo (recomendado)
+npx -y @anthoo582/retrace-mcp
+
+# o instalar global
+npm install -g @anthoo582/retrace-mcp
+retrace-mcp
+```
+
+### Instalar herramientas externas (automático)
+
+```bash
+# CLI
+npx -y @anthoo582/retrace-mcp install-tools
+
+# o dentro del repo
+node scripts/install-tools.mjs
+```
+
+Desde un agente MCP: llama `retrace_install_tools` con `confirm=true` y Retrace instala lo que pueda automáticamente.
+Si una herramienta no tiene instalador automático, la respuesta incluye comando/link y puedes dejar el binario en `tools/bin/` (Retrace lo usa directo desde el repo).
+
+### Desde código fuente
 
 ```bash
 git clone https://github.com/anthoo582/retrace-mcp.git
@@ -243,13 +274,6 @@ npm run build
 npm run probe
 ```
 
-Para instalar el paquete publicado sin clonar el repositorio:
-
-```bash
-npm install -g @anthoo582/retrace-mcp
-retrace-mcp
-```
-
 `npm run probe` comprueba Node, workspace, límites y adaptadores externos.
 Para arrancar el servidor:
 
@@ -257,27 +281,20 @@ Para arrancar el servidor:
 node dist/index.js
 ```
 
-### Python bridge y servidor alternativo
+### Python (solo sidecar opcional)
 
-El servidor oficial sigue siendo `node dist/index.js`. Para las tools MIPS,
-TypeScript ejecuta bajo demanda `src/mips/py/mips_disasm.py` con el intérprete
-definido por `RETRACE_PYTHON`; ese bridge requiere `capstone` instalado.
+Servidor MCP oficial: **TypeScript** (`node dist/index.js` / `npx @anthoo582/retrace-mcp`).
 
-El paquete `src/retrace_mcp` es un servidor MCP Python alternativo, conservado
-para compatibilidad e investigación. No es necesario para arrancar el servidor
-TypeScript ni debe confundirse con la instalación principal.
+Python se usa solo como sidecar para desensamble MIPS (`src/mips/py/mips_disasm.py`) y requiere:
+```bash
+python -m pip install --upgrade capstone pyelftools
+```
+
+`src/retrace_mcp/` queda como código Python legacy/experimental (no es el producto principal, no instalar como servidor MCP principal).
 
 ```bash
-python -m venv .venv
-
-# Windows (PowerShell)
-.venv\Scripts\Activate.ps1
-
-# Linux / macOS
-source .venv/bin/activate
-
-pip install -e ".[dev]"
-python -m retrace_mcp --transport stdio
+pip install -e .[dev]
+python -m pytest tests/python -q
 ```
 
 `pyelftools` se usa en el servidor Python alternativo y en validaciones auxiliares;
@@ -362,7 +379,7 @@ versión, roots, política de escritura y adaptadores disponibles.
 
 ```text
 src/
-  index.ts              # arranque MCP y registro de las 76 tools
+  index.ts              # arranque MCP y registro de las 78 tools
   tools/                # validación y superficie MCP por subsistema
   parsers/              # N64 ROM, ELF, símbolos
   mips/                 # desensamblado, análisis y reconstrucción
@@ -395,7 +412,7 @@ scripts/                # probe y generador de diagramas
 | Documento | Contenido |
 | --- | --- |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Capas, flujo de una tool y modelo de certeza |
-| [`docs/TOOLS.md`](docs/TOOLS.md) | Catálogo de las 76 tools y política de escritura |
+| [`docs/TOOLS.md`](docs/TOOLS.md) | Catálogo de las 78 tools y política de escritura |
 | [`docs/VERIFIED-STATUS.md`](docs/VERIFIED-STATUS.md) | Conteos reproducibles, entorno y límites conocidos |
 | [`docs/SKILLS.md`](docs/SKILLS.md) | Las 23 skills y su procedencia |
 | [`docs/COMPARISON_ENGINE.md`](docs/COMPARISON_ENGINE.md) | Normalización, métricas y niveles de equivalencia |
@@ -404,7 +421,6 @@ scripts/                # probe y generador de diagramas
 | [`docs/AUDIT.md`](docs/AUDIT.md) | Auditoría del entorno |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Próximos pasos y límites |
 | [`docs/installation.md`](docs/installation.md) | Instalación por cliente |
-| [`reports/Portabilidad N64 a PS2.md`](reports/Portabilidad%20N64%20a%20PS2.md) | Investigación y hoja de ruta del port |
 | [`CHANGELOG.md`](CHANGELOG.md) | Historial de versiones |
 
 Los diagramas son generados desde un único modelo:
@@ -448,7 +464,7 @@ Protocolo completo en [`docs/coordination/PROTOCOL.md`](docs/coordination/PROTOC
 
 MIT. Consulta [`LICENSE`](LICENSE).
 
-Retrace no distribuye ni incluye datos de juegos. Las herramientas externas
+Usa Retrace solo con binarios/dumps que poseas legalmente y tengas derecho a analizar. Retrace no distribuye ni incluye datos de juegos. Las herramientas externas
 (binutils, radare2, Ghidra, toolchains, emuladores) se invocan como procesos
 opcionales y conservan sus propias licencias; la procedencia se documenta en
 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md).
