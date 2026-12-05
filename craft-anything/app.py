@@ -422,6 +422,65 @@ if (-not $existingSdk) {{
 """
         self.run_cmd("Deps: PS2SDK/PS2DEV (best effort)", ps2_cmd)
 
+        # Fix missing MinGW runtime DLLs for PS2DEV Windows toolchain (common: libiconv/libwinpthread)
+        ps2_cmd2 = f'''
+$base = '{str(Path(self.output_base.get().strip() or ".") / "_tools" / "ps2dev").replace("'", "''")}'
+$ee = Get-ChildItem -Recurse -Directory $base -Filter ee -ErrorAction SilentlyContinue | Where-Object {{ Test-Path (Join-Path $_.FullName 'bin\\mips64r5900el-ps2-elf-gcc.exe') }} | Select-Object -First 1
+if ($ee) {{
+  $bins = @((Join-Path $ee.FullName 'bin'))
+  foreach ($n in @('iop','dvp')) {{ $x = Get-ChildItem -Recurse -Directory $base -Filter $n -ErrorAction SilentlyContinue | Where-Object {{ Test-Path (Join-Path $_.FullName 'bin') }} | Select-Object -First 1; if ($x) {{ $bins += (Join-Path $x.FullName 'bin') }} }}
+  $gcc = Join-Path $ee.FullName 'bin\\mips64r5900el-ps2-elf-gcc.exe'
+  $oldEAP = $ErrorActionPreference; $ErrorActionPreference='SilentlyContinue'
+  & $gcc --version 2>$null 1>$null
+  $gccExit = $LASTEXITCODE
+  $ErrorActionPreference=$oldEAP
+  if ($gccExit -eq -1073741515 -or $gccExit -eq 3221225781) {{
+    Write-Host 'ee-gcc falta DLL runtime; instalando libiconv/libwinpthread (MSYS2)...'
+    python -m pip install --quiet zstandard | Out-Null
+    $binsStr = ($bins -join '|')
+    $tmpBins = Join-Path $env:TEMP 'retrace_ps2_bins.txt'
+    Set-Content -Path $tmpBins -Value $binsStr -Encoding UTF8
+    $py = @"
+import urllib.request, tarfile, io, os, zstandard, tempfile, subprocess
+base='https://mirror.msys2.org/mingw/mingw32/'
+pkgs=['mingw-w64-i686-libwinpthread-git-12.0.0.r747.g1a99f8514-1-any.pkg.tar.zst','mingw-w64-i686-libiconv-1.19.1-1-any.pkg.tar.zst']
+dest_dirs = open(os.path.join(os.environ['TEMP'],'retrace_ps2_bins.txt'),encoding='utf-8-sig').read().strip().split('|')
+for pkg in pkgs:
+    url=base+pkg
+    print('dl', pkg)
+    try:
+        req=urllib.request.Request(url, headers={{'User-Agent':'Mozilla/5.0'}})
+        data=urllib.request.urlopen(req,timeout=60).read()
+    except Exception:
+        tmp=os.path.join(tempfile.gettempdir(),'_pkg.zst')
+        subprocess.check_call(['curl.exe','-L','-o',tmp,url])
+        data=open(tmp,'rb').read()
+    dctx=zstandard.ZstdDecompressor()
+    tarbytes=dctx.decompress(data, max_output_size=500*1024*1024)
+    with tarfile.open(fileobj=io.BytesIO(tarbytes)) as tf:
+        for m in tf.getmembers():
+            if not m.isfile(): continue
+            if '/bin/' in m.name.lower() and m.name.lower().endswith('.dll'):
+                name=os.path.basename(m.name); f=tf.extractfile(m).read()
+                for dd in dest_dirs:
+                    os.makedirs(dd, exist_ok=True)
+                    out=os.path.join(dd,name)
+                    if not os.path.exists(out): open(out,'wb').write(f); print('  wrote', out)
+print('ok')
+"@
+    $tmp = Join-Path $env:TEMP 'retrace_fix_ps2dev.py'
+    Set-Content -Path $tmp -Value $py -Encoding UTF8
+    python $tmp
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+  }} else {{
+    Write-Host "ee-gcc OK (exit $gccExit)."
+  }}
+}} else {{
+  Write-Host 'No se encontro ee-gcc para verificar (PS2DEV puede faltar).'
+}}
+'''
+        self.run_cmd("Deps: fix PS2DEV runtime DLLs", ps2_cmd2)
+
         # quick verify
         env = self._extra_env()
         def which(name):
