@@ -559,32 +559,20 @@ $make = Get-Command make -ErrorAction SilentlyContinue
 if (-not $make) {{ $make = Get-Command mingw32-make -ErrorAction SilentlyContinue }}
 if (-not $make) {{ Write-Host 'Falta make/PS2SDK. Usa boton Instalar dependencias y reinicia la app.'; exit 1 }}
 cd '{src}'
-& $make.Source iso
+& $make.Source
+if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}
+if (Test-Path 'game.elf') {{ Write-Host 'ELF generado: game.elf' }}
+$mkiso = Get-Command mkisofs -ErrorAction SilentlyContinue
+if (-not $mkiso) {{ $mkiso = Get-Command genisoimage -ErrorAction SilentlyContinue }}
+if ($mkiso -and (Test-Path 'game.elf')) {{
+  New-Item -ItemType Directory -Force -Path ../build/iso_root | Out-Null
+  Copy-Item game.elf ../build/iso_root/SLUS_000.00 -Force
+  & $mkiso.Source -o ../build/game.iso ../build/iso_root
+  if ($LASTEXITCODE -eq 0) {{ Write-Host 'ISO generada: ../build/game.iso' }} else {{ Write-Host 'Fallo ISO (mkisofs). ELF queda listo.' }}
+}} else {{
+  Write-Host 'No hay mkisofs/genisoimage; se deja ELF compilado (sin ISO).'
+}}
 """
         ok = self.run_cmd("Ready: generar ISO/artefacto", cmd)
         if ok:
-            self.log(f"[ok] Revisa: {d / 'dist'}")
-        (d / "retrace/logs/ready.log").write_text(self.log_text.get("1.0", "end"), encoding="utf-8")
-
-    def start_all(self):
-        self.step_study()
-        self.step_build()
-        self.step_check()
-        self.step_ready()
-
-    def open_project_folder(self):
-        d = self.project_dir()
-        if d.exists():
-            os.startfile(str(d))  # windows
-        else:
-            self.set_status("Proyecto no existe aun. Usa Build/Study primero.")
-
-
-def write_if_missing(path: Path, content: str):
-    if not path.exists():
-        path.write_text(content, encoding="utf-8")
-
-
-if __name__ == "__main__":
-    app = CraftApp()
-    app.mainloop()
+            self.set_status("Ready completado: revisa carpeta build/ (ELF/ISO) en el proyecto.")
