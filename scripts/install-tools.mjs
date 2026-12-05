@@ -13,9 +13,20 @@ const args = new Set(process.argv.slice(2));
 const dry = args.has("--dry-run") || args.has("-n");
 const only = process.argv.find((a) => a.startsWith("--only="))?.split("=")[1]?.split(",").filter(Boolean);
 
+function hasWinget() {
+  if (process.platform !== "win32") return false;
+  const r = spawnSync("powershell.exe", ["-NoProfile","-Command","Get-Command winget -ErrorAction SilentlyContinue"], { stdio: "ignore" });
+  return r.status === 0;
+}
+const WINGET = hasWinget();
+
 function run(cmd) {
   console.log(`\n> ${cmd}`);
   if (dry) return { status: 0, dry: true };
+  if (process.platform === "win32" && cmd.startsWith("winget ") && !WINGET) {
+    console.log("  winget no disponible. Saltando comando winget.");
+    return { status: 1, skipped: true };
+  }
   const shell = process.platform === "win32" ? "powershell.exe" : "sh";
   const shellArgs = process.platform === "win32" ? ["-NoProfile", "-Command", cmd] : ["-lc", cmd];
   const r = spawnSync(shell, shellArgs, { stdio: "inherit" });
