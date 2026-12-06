@@ -1,7 +1,16 @@
 import json
+import io
 import os
+import queue
+import re
+import shutil
 import subprocess
+import sys
+import tarfile
+import tempfile
 import threading
+import traceback
+import urllib.request
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
@@ -9,27 +18,38 @@ from datetime import datetime
 
 APP_TITLE = "Craft Anything - N64 -> PS2 (MVP)"
 
-DEFAULT_MAKEFILE = """EE_BIN = game.elf
+DEFAULT_MAKEFILE = """# Makefile PS2 (Craft Anything) - autocontenido, no depende de samples/
+EE_BIN = game.elf
 EE_OBJS = src/main.o src/game_port.o
-EE_CFLAGS = -Iinclude -O2 -G0 -Wall
+
+EE_TOOL_PREFIX ?= mips64r5900el-ps2-elf-
+EE_CC = $(EE_TOOL_PREFIX)gcc
+EE_CFLAGS = -D_EE -G0 -O2 -Wall -Iinclude -I$(PS2SDK)/ee/include -I$(PS2SDK)/common/include
+EE_LDFLAGS = -L$(PS2SDK)/ee/lib -Wl,-zmax-page-size=128
+EE_LIBS = -ldebug
+EE_LINKFILE ?= $(PS2SDK)/ee/startup/linkfile
 
 all: $(EE_BIN)
-clean:\n\trm -f $(EE_OBJS) $(EE_BIN)
 
-# Requiere PS2SDK configurado
-include $(PS2SDK)/samples/Makefile.pref
-include $(PS2SDK)/samples/Makefile.eeglobal
+%.o: %.c
+\t$(EE_CC) $(EE_CFLAGS) -c $< -o $@
+
+$(EE_BIN): $(EE_OBJS)
+\t$(EE_CC) -T$(EE_LINKFILE) -o $(EE_BIN) $(EE_OBJS) $(EE_LDFLAGS) $(EE_LIBS)
+
+clean:
+\t-del /Q /F $(subst /,\\,$(EE_OBJS) $(EE_BIN)) 2>NUL
+
+.PHONY: all clean
 """
 
 DEFAULT_MAIN_C = """#include <tamtypes.h>
 #include <kernel.h>
-#include <sifrpc.h>
 #include <debug.h>
 #include <unistd.h>
 #include "game_port.h"
 
 int main(void) {
-    SifInitRpc(0);
     init_scr();
     scr_printf("Craft Anything N64->PS2\\n");
     scr_printf("Proyecto base generado.\\n");
@@ -74,6 +94,169 @@ def sanitize_name(name: str) -> str:
     return s or "proyecto-ps2"
 
 
+def write_if_missing(path: Path, text: str) -> None:
+    """Crea el archivo solo si no existe (no pisa trabajo del usuario)."""
+    p = Path(path)
+    if p.exists():
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+
+
+def find_powershell() -> str:
+    """Windows PowerShell 5.1 o PowerShell 7 (pwsh)."""
+    for name in ("powershell", "pwsh"):
+        exe = shutil.which(name)
+        if exe:
+            return exe
+    return "powershell"
+
+
+def find_local_repo() -> Path | None:
+    """Busca el repo retrace-mcp (package.json con el nombre esperado)."""
+    here = Path(__file__).resolve().parent
+    for cand in [here, *here.parents]:
+        pkg = cand / "package.json"
+        if not pkg.is_file():
+            continue
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if data.get("name") == "@anthoo582/retrace-mcp":
+            return cand
+    return None
+
+
+# --- PS2DEV Windows: DLLs runtime de MSYS2 mingw32 que el toolchain no trae ---
+MSYS2_W32_URL = "https://mirror.msys2.org/mingw/mingw32/"
+PS2DEV_RUNTIME_PKGS = [
+    ("libwinpthread", "libwinpthread-1.dll"),
+    ("libiconv", "libiconv-2.dll"),
+    ("gmp", "libgmp-10.dll"),
+    ("mpfr", "libmpfr-6.dll"),
+    ("mpc", "libmpc-3.dll"),
+    ("isl", "libisl-23.dll"),
+    ("zstd", "libzstd.dll"),
+    ("gcc-libs", "libgcc_s_dw2-1.dll"),
+]
+
+
+def _http_get(url: str, timeout: int = 180) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        return urllib.request.urlopen(req, timeout=timeout).read()
+    except Exception:
+        # el mirror a veces da 403 a urllib; curl.exe siempre esta en Windows 10+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "dl.bin"
+            subprocess.run(
+                ["curl.exe", "-sL", "--retry", "3", "-o", str(out), url],
+                check=True,
+                capture_output=True,
+            )
+            return out.read_bytes()
+
+
+def _msys2_package_names() -> list[str]:
+    html = _http_get(MSYS2_W32_URL).decode("utf-8", "replace")
+    return re.findall(r'href="([^"]+\.pkg\.tar\.zst)"', html)
+
+
+def _pick_packages(listing: list[str]) -> list[tuple[str, list[str]]]:
+    """Devuelve [(dll_esperada, [paquetes candidatos de mas nuevo a mas viejo])]."""
+    picked = []
+    for prefix, dll in PS2DEV_RUNTIME_PKGS:
+        pat = re.compile(rf"^mingw-w64-i686-{re.escape(prefix)}-[0-9]")
+        if prefix == "libwinpthread":
+            pat = re.compile(r"^mingw-w64-i686-libwinpthread(-git)?-[0-9]")
+        cands = [
+            n for n in listing
+            if pat.match(n) and not any(x in n for x in ("-dev", "-debug", "-doc"))
+        ]
+        picked.append((dll, list(reversed(cands))))
+    return picked
+
+
+def _extract_dlls(pkg_name: str, data: bytes, tmpdir: Path) -> dict[str, bytes]:
+    """Saca los .dll de /bin/ dentro de un .pkg.tar.zst (zstandard o tar.exe)."""
+    result: dict[str, bytes] = {}
+    try:
+        import zstandard  # type: ignore
+
+        raw = zstandard.ZstdDecompressor().decompress(data, max_output_size=600 * 1024 * 1024)
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
+            for m in tf.getmembers():
+                low = m.name.lower()
+                if m.isfile() and "/bin/" in low and low.endswith(".dll"):
+                    f = tf.extractfile(m)
+                    if f:
+                        result[os.path.basename(m.name)] = f.read()
+        return result
+    except Exception:
+        pass
+
+    pkg_file = tmpdir / "pkg.tar.zst"
+    pkg_file.write_bytes(data)
+    outdir = tmpdir / "pkg"
+    outdir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["tar.exe", "-xf", str(pkg_file), "-C", str(outdir)], capture_output=True)
+    for dll in outdir.rglob("*.dll"):
+        if "bin" in [p.lower() for p in dll.parts]:
+            result[dll.name] = dll.read_bytes()
+    return result
+
+
+def install_ps2dev_runtime_dlls(ps2dev_root: Path, log) -> bool:
+    """Copia las DLLs runtime que faltan en ee/bin, iop/bin, dvp/bin y bin."""
+    dests = {ps2dev_root / "bin"}
+    for sub in ("ee", "iop", "dvp"):
+        dests.add(ps2dev_root / sub / "bin")
+    for cc1 in ps2dev_root.rglob("cc1.exe"):
+        dests.add(cc1.parent)
+
+    try:
+        listing = _msys2_package_names()
+    except Exception as e:
+        log(f"[warn] No pude leer el indice de MSYS2: {e}")
+        return False
+
+    log(f"[info] MSYS2 mingw32: {len(listing)} paquetes disponibles.")
+    have_any = False
+    with tempfile.TemporaryDirectory() as td:
+        tmpdir = Path(td)
+        for dll, candidates in _pick_packages(listing):
+            if not candidates:
+                log(f"[warn] Sin paquete MSYS2 para {dll}")
+                continue
+            got = False
+            for pkg in candidates:
+                try:
+                    data = _http_get(MSYS2_W32_URL + pkg)
+                    dlls = _extract_dlls(pkg, data, tmpdir)
+                except Exception as e:
+                    log(f"[warn] Fallo {pkg}: {e}")
+                    continue
+                if dll not in dlls:
+                    continue
+                for d in dests:
+                    d.mkdir(parents=True, exist_ok=True)
+                    (d / dll).write_bytes(dlls[dll])
+                # otras DLLs del mismo paquete (dependencias)
+                for name, blob in dlls.items():
+                    for d in dests:
+                        target = d / name
+                        if not target.exists():
+                            target.write_bytes(blob)
+                log(f"[ok] {dll}  <- {pkg}")
+                got = True
+                have_any = True
+                break
+            if not got:
+                log(f"[warn] No encontre {dll} en MSYS2 (prueba manual).")
+    return have_any
+
+
 class CraftApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -81,20 +264,56 @@ class CraftApp(tk.Tk):
         self.geometry("1100x720")
         self.minsize(980, 640)
 
+        # Cola para que los hilos de trabajo no toquen Tkinter directamente.
+        self._ui_queue = queue.Queue()
+        self._log_buffer = []
+        self._log_lock = threading.Lock()
+        self._busy = False
+        self.work_dir = Path(__file__).resolve().parent
+
         self.rom_path = tk.StringVar()
         self.output_base = tk.StringVar()
         self.project_name = tk.StringVar(value="mi-juego-ps2")
         self.provider = tk.StringVar(value="OpenCode")
         self.retrace_cmd = tk.StringVar(value=self._default_retrace_cmd())
+        self.agent_cmd = tk.StringVar(value="")
+        self.agent_model = tk.StringVar(value="")
+        self.agent_iters = tk.StringVar(value="3")
+        self.agent_auto = tk.BooleanVar(value=True)
         self.status = tk.StringVar(value="Listo. Elige ROM, carpeta y proveedor IA.")
 
         self._build_ui()
+        self._pump_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.log("Craft Anything (N64 -> PS2) MVP")
-        self.log("Flujo: Study -> Build -> Check -> Ready")
-        self.log("Usa Retrace MCP + agente IA. Solo ROMs legales. Sin port magico automatico.\n")
+        self.log("Flujo automatico: Deps -> Study -> Build -> PORT IA -> Ready")
+        self.log("El agente IA (OpenCode/Claude/Codex) trabaja solo y compila hasta game.elf.\n")
+
+    def _pump_ui(self):
+        """Ejecuta en el hilo principal lo que encolaron los hilos de trabajo."""
+        try:
+            while True:
+                fn, args = self._ui_queue.get_nowait()
+                try:
+                    fn(*args)
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        try:
+            self.after(80, self._pump_ui)
+        except tk.TclError:
+            pass
+
+    def _on_close(self):
+        self._busy = False
+        self.destroy()
 
     def _default_retrace_cmd(self) -> str:
-        # Prefer local repo build if present (dev mode), else npx package.
+        # Prefer local repo build (real, funcional). El paquete npm no esta publicado.
+        repo = find_local_repo()
+        if repo is not None:
+            return f'node "{repo / "dist" / "index.js"}"'
         here = Path(__file__).resolve().parent
         candidates = [
             here.parent / "dist" / "index.js",  # when app inside retrace-mcp repo
@@ -103,8 +322,7 @@ class CraftApp(tk.Tk):
         for c in candidates:
             if c.exists():
                 return f'node "{c}"'
-        # Use npm exec to avoid broken local python shim named retrace-mcp.exe
-        return "npm exec --yes -- @anthoo582/retrace-mcp@latest"
+        return "retrace-mcp"
 
     def _build_ui(self):
         top = ttk.Frame(self, padding=10)
@@ -132,17 +350,29 @@ class CraftApp(tk.Tk):
 
         ttk.Label(form, text="Comando Retrace MCP").grid(row=4, column=0, sticky="w", pady=4)
         ttk.Entry(form, textvariable=self.retrace_cmd, width=42).grid(row=4, column=1, sticky="we", pady=4)
+
+        ttk.Label(form, text="Modelo IA (opcional)").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=self.agent_model, width=42).grid(row=5, column=1, sticky="we", pady=4)
+
+        ttk.Label(form, text="Iteraciones IA").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Spinbox(form, from_=1, to=10, textvariable=self.agent_iters, width=6).grid(row=6, column=1, sticky="w", pady=4)
+
+        ttk.Checkbutton(form, text="Auto-aprobar permisos del agente (edita y compila solo)", variable=self.agent_auto).grid(row=7, column=0, columnspan=2, sticky="w", pady=4)
+
+        ttk.Label(form, text="Comando IA (vacio=auto)").grid(row=8, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=self.agent_cmd, width=42).grid(row=8, column=1, sticky="we", pady=4)
         form.columnconfigure(1, weight=1)
 
         actions = ttk.LabelFrame(left, text="Pasos (Craft Anything)", padding=10)
         actions.pack(fill="x", pady=(10, 0))
-        ttk.Button(actions, text="START (flujo completo)", command=lambda: self.run_bg(self.start_all)).pack(fill="x", pady=2)
+        ttk.Button(actions, text="START (flujo completo + port IA)", command=lambda: self.run_bg(self.start_all)).pack(fill="x", pady=2)
         ttk.Button(actions, text="Instalar dependencias (auto)", command=lambda: self.run_bg(self.step_install_deps)).pack(fill="x", pady=2)
         ttk.Separator(actions).pack(fill="x", pady=6)
         ttk.Button(actions, text="1. Study (analizar ROM + tools + prompt)", command=lambda: self.run_bg(self.step_study)).pack(fill="x", pady=2)
         ttk.Button(actions, text="2. Build (crear proyecto PS2 base)", command=lambda: self.run_bg(self.step_build)).pack(fill="x", pady=2)
-        ttk.Button(actions, text="3. Check (compilar)", command=lambda: self.run_bg(self.step_check)).pack(fill="x", pady=2)
-        ttk.Button(actions, text="4. Ready (ISO/artefacto final)", command=lambda: self.run_bg(self.step_ready)).pack(fill="x", pady=2)
+        ttk.Button(actions, text="3. PORT automatico (agente IA)", command=lambda: self.run_bg(self.step_port)).pack(fill="x", pady=2)
+        ttk.Button(actions, text="4. Check (compilar)", command=lambda: self.run_bg(self.step_check)).pack(fill="x", pady=2)
+        ttk.Button(actions, text="5. Ready (ISO/artefacto final)", command=lambda: self.run_bg(self.step_ready)).pack(fill="x", pady=2)
         ttk.Separator(actions).pack(fill="x", pady=6)
         ttk.Button(actions, text="Abrir carpeta proyecto", command=self.open_project_folder).pack(fill="x", pady=2)
         ttk.Button(actions, text="Limpiar log", command=self.clear_log).pack(fill="x", pady=2)
@@ -172,17 +402,32 @@ class CraftApp(tk.Tk):
         self._row_file(parent, label, var, cmd, row)
 
     def log(self, msg: str):
-        ts = datetime.now().strftime("%H:%M:%S")
-        self.log_text.insert("end", f"[{ts}] {msg}\n")
+        line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+        with self._log_lock:
+            self._log_buffer.append(line)
+        if threading.current_thread() is not threading.main_thread():
+            self._ui_queue.put((self._show_log_line, (line,)))
+            return
+        self._show_log_line(line)
+
+    def _show_log_line(self, line: str):
+        self.log_text.insert("end", line + "\n")
         self.log_text.see("end")
-        self.update_idletasks()
+
+    def log_snapshot(self) -> str:
+        with self._log_lock:
+            return "\n".join(self._log_buffer) + "\n"
 
     def clear_log(self):
+        with self._log_lock:
+            self._log_buffer.clear()
         self.log_text.delete("1.0", "end")
 
     def set_status(self, msg: str):
+        if threading.current_thread() is not threading.main_thread():
+            self._ui_queue.put((self.set_status, (msg,)))
+            return
         self.status.set(msg)
-        self.update_idletasks()
 
     def pick_rom(self):
         p = filedialog.askopenfilename(title="Seleccionar ROM N64", filetypes=[("N64 ROM", "*.z64 *.n64 *.v64 *.bin"), ("Todos", "*.*")])
@@ -214,7 +459,7 @@ class CraftApp(tk.Tk):
             "provider": self.provider.get(),
             "rom": self.rom_path.get().strip(),
             "createdAt": datetime.now().isoformat(timespec="seconds"),
-            "pipeline": ["study", "build", "check", "ready"],
+            "pipeline": ["study", "build", "port", "check", "ready"],
             "retrace": {
                 "server": "@anthoo582/retrace-mcp",
                 "recommended": ["retrace_probe", "port_n64_to_ps2_readiness", "retrace_install_tools", "mips_disassemble", "generate_ps2_project", "create_ps2_project", "build_ps2", "run_pcsx2"]
@@ -243,6 +488,9 @@ class CraftApp(tk.Tk):
             Path(os.path.expandvars(r"%ProgramFiles%\ezwinports\bin")),
             Path(os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links")),
         ]
+        repo = find_local_repo()
+        if repo is not None:
+            candidates.append(repo / "tools" / "bin")
         # auto-detect ps2sdk wherever it landed
         ps2sdk_dir = None
         for root in [base / "_tools" / "ps2dev", Path("C:/ps2dev")]:
@@ -274,39 +522,228 @@ class CraftApp(tk.Tk):
             env["PATH"] = ";".join(extra + [env.get("PATH","")])
         return env
 
-    def run_cmd(self, title: str, cmd: str) -> bool:
+    def run_cmd(self, title: str, cmd: str, cwd: str | None = None, timeout: int = 3600) -> bool:
         self.set_status(f"Ejecutando: {title}")
         self.log(f"== {title} ==")
         self.log(f"$ {cmd}")
+        full_cmd = (
+            "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new();"
+            "$ErrorActionPreference='Continue';" + cmd
+        )
         try:
-            proc = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, cwd=str(Path.cwd()), env=self._extra_env())
-            if proc.stdout.strip():
-                self.log(proc.stdout.rstrip())
-            if proc.stderr.strip():
-                self.log(proc.stderr.rstrip())
-            if proc.returncode == 0:
-                self.log(f"[ok] {title}")
-                self.set_status(f"{title}: OK")
-                return True
-            self.log(f"[error] {title} (exit {proc.returncode})")
-            self.set_status(f"{title}: error ({proc.returncode})")
+            proc = subprocess.Popen(
+                [find_powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", full_cmd],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=cwd or str(self.work_dir),
+                env=self._extra_env(),
+            )
+        except FileNotFoundError as e:
+            self.log(f"[error] No se encontro PowerShell: {e}")
+            self.set_status("Error: falta PowerShell")
             return False
         except Exception as e:
             self.log(f"[error] {e}")
             self.set_status(f"Error: {e}")
             return False
 
+        def reader():
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if line:
+                        self.log(line)
+            except Exception:
+                pass
+
+        pump = threading.Thread(target=reader, daemon=True)
+        pump.start()
+
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+            self.log(f"[error] {title}: tiempo agotado ({timeout}s)")
+            self.set_status(f"{title}: timeout")
+            return False
+        pump.join(timeout=5)
+
+        if code == 0:
+            self.log(f"[ok] {title}")
+            self.set_status(f"{title}: OK")
+            return True
+        self.log(f"[error] {title} (exit {code})")
+        self.set_status(f"{title}: error ({code})")
+        return False
+
     def run_bg(self, fn):
-        t = threading.Thread(target=fn, daemon=True)
-        t.start()
+        if self._busy:
+            self.log("[info] Ya hay una tarea en curso. Espera a que termine.")
+            return
+        self._busy = True
+
+        def runner():
+            try:
+                fn()
+            except Exception:
+                self.log("[error] Fallo inesperado:\n" + traceback.format_exc())
+                self.set_status("Error inesperado. Revisa el log.")
+            finally:
+                self._busy = False
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def start_all(self):
+        """Flujo completo: deps -> study -> build -> check -> ready."""
+        if not self.rom_path.get().strip():
+            self.set_status("Falta seleccionar la ROM N64.")
+            self.log("[error] Elige primero la ROM N64.")
+            return
+        if not self.output_base.get().strip():
+            self.set_status("Falta la carpeta de salida.")
+            self.log("[error] Elige primero la carpeta de salida.")
+            return
+
+        self.log("\n########## FLUJO COMPLETO: INICIO ##########")
+        steps = [
+            ("Instalar dependencias", self.step_install_deps),
+            ("Study", self.step_study),
+            ("Build", self.step_build),
+            ("PORT automatico (IA)", self.step_port),
+            ("Check", self.step_check),
+            ("Ready", self.step_ready),
+        ]
+        for name, fn in steps:
+            self.log(f"---------- {name} ----------")
+            try:
+                result = fn()
+            except Exception:
+                self.log(f"[error] {name} fallo:\n" + traceback.format_exc())
+                result = False
+            if result is False:
+                self.set_status(f"{name}: fallo. Flujo detenido.")
+                self.log(f"########## FLUJO COMPLETO: DETENIDO en {name} ##########")
+                return
+        self.log("########## FLUJO COMPLETO: FIN ##########")
+        self.set_status("Flujo completo terminado. Revisa el log y la carpeta del proyecto.")
+
+    def open_project_folder(self):
+        d = self.project_dir()
+        target = d if d.exists() else Path(self.output_base.get().strip() or ".")
+        if not target.exists():
+            self.log("[info] La carpeta aun no existe. Ejecuta Build o START primero.")
+            return
+        try:
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        except Exception:
+            subprocess.Popen(["explorer", str(target)])
+
+    def ensure_retrace(self) -> str:
+        """Devuelve un comando Retrace funcional; compila el repo local si falta dist/."""
+        cmd = self.retrace_cmd.get().strip()
+        repo = find_local_repo()
+        if repo is None:
+            if not cmd:
+                self.log("[warn] No encontre el repo retrace-mcp ni un comando Retrace configurado.")
+            return cmd
+
+        dist = repo / "dist" / "index.js"
+        if not dist.exists():
+            self.log("[info] Retrace local sin compilar. Ejecutando npm install + npm run build...")
+            installed = self.run_cmd("Retrace: npm install", "npm install --no-audit --no-fund", cwd=str(repo), timeout=1800)
+            built = installed and self.run_cmd("Retrace: npm run build", "npm run build", cwd=str(repo), timeout=1800)
+            if built:
+                self.log(f"[ok] Retrace compilado: {dist}")
+            else:
+                self.log("[error] No pude compilar Retrace. Verifica Node.js/npm instalados.")
+        if dist.exists():
+            cmd = f'node "{dist}"'
+            self.retrace_cmd.set(cmd)
+        return cmd
+
+    def _find_ps2dev_root(self) -> Path | None:
+        base = Path(self.output_base.get().strip() or ".")
+        for root in [base / "_tools" / "ps2dev", Path("C:/ps2dev")]:
+            if not root.exists():
+                continue
+            if (root / "ps2sdk").is_dir():
+                return root
+            hits = [h for h in root.rglob("ps2sdk") if h.is_dir()]
+            if hits:
+                hits.sort(key=lambda p: len(str(p)))
+                return hits[0].parent
+        return None
+
+    def _toolchain_works(self, gcc: Path) -> bool:
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                src = Path(td) / "t.c"
+                src.write_text("int main(void){return 0;}\n", encoding="utf-8")
+                r = subprocess.run(
+                    [str(gcc), "-c", str(src), "-o", str(Path(td) / "t.o")],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    env=self._extra_env(),
+                    timeout=120,
+                )
+                if r.returncode != 0 and (r.stdout.strip() or r.stderr.strip()):
+                    self.log((r.stdout + r.stderr).strip()[-500:])
+                return r.returncode == 0
+        except Exception as e:
+            self.log(f"[warn] No pude probar ee-gcc: {e}")
+            return False
+
+    def _fix_ps2dev_runtime(self) -> None:
+        root = self._find_ps2dev_root()
+        if root is None:
+            self.log("[info] PS2DEV aun no esta; se omite el fix de DLLs.")
+            return
+        gcc = next(root.rglob("mips64r5900el-ps2-elf-gcc.exe"), None)
+        if gcc is None:
+            self.log("[info] ee-gcc no encontrado; se omite el fix de DLLs.")
+            return
+
+        self.log("[info] Probando toolchain ee-gcc...")
+        if self._toolchain_works(gcc):
+            self.log("[check] ee-gcc compila correctamente.")
+            return
+
+        self.log("[info] ee-gcc no compila: faltan DLLs runtime. Instalando desde MSYS2...")
+        self.run_cmd("Deps: Python zstandard", f'& "{sys.executable}" -m pip install --quiet zstandard', timeout=600)
+        try:
+            got = install_ps2dev_runtime_dlls(root, self.log)
+        except Exception:
+            self.log("[warn] Fallo el instalador de DLLs:\n" + traceback.format_exc())
+            return
+
+        if got and self._toolchain_works(gcc):
+            self.log("[ok] Toolchain PS2DEV reparado: ya puede compilar.")
+        elif got:
+            self.log("[warn] Copie DLLs pero ee-gcc sigue fallando. Revisa el log.")
+        else:
+            self.log("[warn] No pude reparar el toolchain automaticamente.")
 
     def step_install_deps(self):
         """Instala dependencias/herramientas automaticamente (lo que se pueda)."""
         self.set_status("Instalando dependencias...")
+        retrace = self.ensure_retrace()
         # base python deps for retrace sidecar
-        self.run_cmd("Deps: Python (capstone/pyelftools)", "python -m pip install --upgrade capstone pyelftools")
+        self.run_cmd("Deps: Python (capstone/pyelftools)", f'& "{sys.executable}" -m pip install --upgrade capstone pyelftools')
 
-        has_winget = subprocess.run(["powershell","-NoProfile","-Command","Get-Command winget -ErrorAction SilentlyContinue"], capture_output=True, text=True).returncode == 0
+        try:
+            has_winget = subprocess.run(
+                [find_powershell(), "-NoProfile", "-NonInteractive", "-Command", "Get-Command winget -ErrorAction SilentlyContinue"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+            ).returncode == 0
+        except Exception:
+            has_winget = False
         if has_winget:
             self.run_cmd("Deps: make (winget)", "winget install --id ezwinports.make -e --accept-source-agreements --accept-package-agreements")
             self.run_cmd("Deps: cmake (winget)", "winget install --id Kitware.CMake -e --accept-source-agreements --accept-package-agreements")
@@ -337,13 +774,13 @@ if (!(Test-Path $makeExe)) {{
       Write-Host "Descargando make portable desde $url ..."
       $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
       if ($curl) {{
-        & $curl.Source -L -o $zip $url | Out-Null
+        & $curl.Source -L --retry 3 -o $zip $url | Out-Null
       }} else {{
         Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -MaximumRedirection 10 -UserAgent 'Mozilla/5.0'
       }}
       if (!(Test-Path $zip)) {{ throw "No se descargo zip" }}
-      $head = [System.Text.Encoding]::ASCII.GetString((Get-Content -Path $zip -Encoding Byte -TotalCount 4))
-      if ($head -ne 'PK' + [char]3 + [char]4) {{ throw "Archivo descargado no es zip valido (quizas HTML). Se limpia." }}
+      $bytes = [System.IO.File]::ReadAllBytes($zip)
+      if ($bytes.Length -lt 4 -or $bytes[0] -ne 0x50 -or $bytes[1] -ne 0x4B) {{ throw "Archivo descargado no es zip valido (quizas HTML). Se limpia." }}
       Expand-Archive -Force -Path $zip -DestinationPath $tmp
       $found = Get-ChildItem -Recurse $tmp -Filter make.exe | Select-Object -First 1
       if ($found) {{
@@ -369,7 +806,7 @@ if (!(Test-Path $makeExe)) {{
         self.run_cmd("Deps: make (portable)", make_cmd)
 
         # retrace tool installer (auto)
-        self.run_cmd("Deps: Retrace tools (auto)", f"{self.retrace_cmd.get().strip()} install-tools")
+        self.run_cmd("Deps: Retrace tools (auto)", f"$env:RETRACE_PYTHON='{sys.executable}'; {retrace} install-tools")
 
         # PS2DEV (best effort, Windows) - resolve latest asset via GitHub API
         ps2dev = Path(self.output_base.get().strip() or ".") / "_tools" / "ps2dev"
@@ -422,64 +859,8 @@ if (-not $existingSdk) {{
 """
         self.run_cmd("Deps: PS2SDK/PS2DEV (best effort)", ps2_cmd)
 
-        # Fix missing MinGW runtime DLLs for PS2DEV Windows toolchain (common: libiconv/libwinpthread)
-        ps2_cmd2 = f'''
-$base = '{str(Path(self.output_base.get().strip() or ".") / "_tools" / "ps2dev").replace("'", "''")}'
-$ee = Get-ChildItem -Recurse -Directory $base -Filter ee -ErrorAction SilentlyContinue | Where-Object {{ Test-Path (Join-Path $_.FullName 'bin\\mips64r5900el-ps2-elf-gcc.exe') }} | Select-Object -First 1
-if ($ee) {{
-  $bins = @((Join-Path $ee.FullName 'bin'))
-  foreach ($n in @('iop','dvp')) {{ $x = Get-ChildItem -Recurse -Directory $base -Filter $n -ErrorAction SilentlyContinue | Where-Object {{ Test-Path (Join-Path $_.FullName 'bin') }} | Select-Object -First 1; if ($x) {{ $bins += (Join-Path $x.FullName 'bin') }} }}
-  $gcc = Join-Path $ee.FullName 'bin\\mips64r5900el-ps2-elf-gcc.exe'
-  $oldEAP = $ErrorActionPreference; $ErrorActionPreference='SilentlyContinue'
-  & $gcc --version 2>$null 1>$null
-  $gccExit = $LASTEXITCODE
-  $ErrorActionPreference=$oldEAP
-  if ($gccExit -eq -1073741515 -or $gccExit -eq 3221225781) {{
-    Write-Host 'ee-gcc falta DLL runtime; instalando libiconv/libwinpthread (MSYS2)...'
-    python -m pip install --quiet zstandard | Out-Null
-    $binsStr = ($bins -join '|')
-    $tmpBins = Join-Path $env:TEMP 'retrace_ps2_bins.txt'
-    Set-Content -Path $tmpBins -Value $binsStr -Encoding UTF8
-    $py = @"
-import urllib.request, tarfile, io, os, zstandard, tempfile, subprocess
-base='https://mirror.msys2.org/mingw/mingw32/'
-pkgs=['mingw-w64-i686-libwinpthread-git-12.0.0.r747.g1a99f8514-1-any.pkg.tar.zst','mingw-w64-i686-libiconv-1.19.1-1-any.pkg.tar.zst']
-dest_dirs = open(os.path.join(os.environ['TEMP'],'retrace_ps2_bins.txt'),encoding='utf-8-sig').read().strip().split('|')
-for pkg in pkgs:
-    url=base+pkg
-    print('dl', pkg)
-    try:
-        req=urllib.request.Request(url, headers={{'User-Agent':'Mozilla/5.0'}})
-        data=urllib.request.urlopen(req,timeout=60).read()
-    except Exception:
-        tmp=os.path.join(tempfile.gettempdir(),'_pkg.zst')
-        subprocess.check_call(['curl.exe','-L','-o',tmp,url])
-        data=open(tmp,'rb').read()
-    dctx=zstandard.ZstdDecompressor()
-    tarbytes=dctx.decompress(data, max_output_size=500*1024*1024)
-    with tarfile.open(fileobj=io.BytesIO(tarbytes)) as tf:
-        for m in tf.getmembers():
-            if not m.isfile(): continue
-            if '/bin/' in m.name.lower() and m.name.lower().endswith('.dll'):
-                name=os.path.basename(m.name); f=tf.extractfile(m).read()
-                for dd in dest_dirs:
-                    os.makedirs(dd, exist_ok=True)
-                    out=os.path.join(dd,name)
-                    if not os.path.exists(out): open(out,'wb').write(f); print('  wrote', out)
-print('ok')
-"@
-    $tmp = Join-Path $env:TEMP 'retrace_fix_ps2dev.py'
-    Set-Content -Path $tmp -Value $py -Encoding UTF8
-    python $tmp
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-  }} else {{
-    Write-Host "ee-gcc OK (exit $gccExit)."
-  }}
-}} else {{
-  Write-Host 'No se encontro ee-gcc para verificar (PS2DEV puede faltar).'
-}}
-'''
-        self.run_cmd("Deps: fix PS2DEV runtime DLLs", ps2_cmd2)
+        # Reparar DLLs runtime que faltan en el toolchain Windows de PS2DEV
+        self._fix_ps2dev_runtime()
 
         # quick verify
         env = self._extra_env()
@@ -503,8 +884,10 @@ print('ok')
         d = self.ensure_scaffold()
         if not d:
             return
-        ok1 = self.run_cmd("Study: comprobar Retrace", f"{self.retrace_cmd.get().strip()} --help")
-        self.run_cmd("Study: instalar tools base", f"{self.retrace_cmd.get().strip()} install-tools --only=capstone,pyelftools")
+        retrace = self.ensure_retrace()
+        if not self.run_cmd("Study: comprobar Retrace", f"{retrace} --help"):
+            self.log("[warn] Retrace no respondio. Revisa el comando Retrace MCP arriba.")
+        self.run_cmd("Study: instalar tools base", f"$env:RETRACE_PYTHON='{sys.executable}'; {retrace} install-tools --only=capstone,pyelftools")
         prompt = f"""PROMPT PARA AGENTE ({self.provider.get()})
 Usa MCP retrace-mcp.
 ROM: {self.rom_path.get()}
@@ -519,7 +902,7 @@ Proyecto: {d}
 7) guardar evidencia. No marcar portado sin boot real.
 """
         (d / "retrace/AGENT_PROMPT.txt").write_text(prompt, encoding="utf-8")
-        (d / "retrace/logs/study.log").write_text(self.log_text.get("1.0", "end"), encoding="utf-8")
+        (d / "retrace/logs/study.log").write_text(self.log_snapshot(), encoding="utf-8")
         self.log(f"[ok] Prompt agente guardado en {d / 'retrace/AGENT_PROMPT.txt'}")
         self.set_status("Study listo. Usa el prompt con tu agente IA + Retrace MCP.")
 
@@ -533,21 +916,289 @@ Proyecto: {d}
         self.log(f"[ok] Scaffold PS2 listo en {d}")
         self.set_status("Build scaffold listo. Falta portar logica real con IA + Retrace.")
 
+    # ------------------------------------------------------------------
+    # PORT automatico: lanza el agente IA (OpenCode/Claude/Codex) en el
+    # proyecto, con Retrace MCP configurado, y compila en bucle.
+    # ------------------------------------------------------------------
+
+    def _retrace_command_parts(self) -> list[str] | None:
+        """Comando para arrancar el servidor MCP Retrace (lista argv)."""
+        repo = find_local_repo()
+        if repo is not None:
+            dist = repo / "dist" / "index.js"
+            if dist.exists():
+                return ["node", str(dist)]
+        cmd = self.retrace_cmd.get().strip()
+        if not cmd:
+            return None
+        parts = [p.strip('"') for p in re.findall(r'"[^"]*"|\S+', cmd)]
+        return parts or None
+
+    @staticmethod
+    def _ps_arg(value: str) -> str:
+        """Argumento seguro para PowerShell -Command."""
+        if value and re.fullmatch(r"[A-Za-z0-9_\-\.:/\\=,+@]+", value):
+            return value
+        return "'" + value.replace("'", "''") + "'"
+
+    def _write_agent_configs(self, d: Path, parts: list[str] | None) -> None:
+        """Escribe la config MCP Retrace que leen OpenCode / Claude / Codex."""
+        if not parts:
+            self.log("[warn] Sin comando Retrace: el agente no tendra MCP. Genera dist/ o revisa el comando.")
+            return
+        command = [str(p) for p in parts]
+        server = {"type": "local", "command": command}
+
+        # OpenCode: opencode.json del proyecto (cwd del agente).
+        # Sin "$schema"/"enabled": OpenCode rechaza el archivo completo si
+        # incluye campos que su schema de MCP no espera.
+        target = d / "opencode.json"
+        cfg: dict = {"mcp": {"servers": {"retrace": server}}}
+        if target.is_file():
+            try:
+                existing = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(existing, dict):
+                    existing.setdefault("mcp", {}).setdefault("servers", {})["retrace"] = server
+                    cfg = existing
+            except Exception:
+                pass
+        target.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        # Claude Code: config stdio + .mcp.json de proyecto
+        claude_cfg = {
+            "mcpServers": {
+                "retrace": {
+                    "type": "stdio",
+                    "command": command[0],
+                    "args": command[1:],
+                    "env": {},
+                }
+            }
+        }
+        (d / "retrace").mkdir(parents=True, exist_ok=True)
+        blob = json.dumps(claude_cfg, indent=2, ensure_ascii=False)
+        (d / "retrace/claude_mcp.json").write_text(blob, encoding="utf-8")
+        (d / ".mcp.json").write_text(blob, encoding="utf-8")
+        self.log(f"[ok] MCP Retrace configurado (OpenCode/Claude) en {d}")
+
+    @staticmethod
+    def _which_any(name: str) -> str | None:
+        """Busca un CLI tambien entre los shims .ps1/.cmd de npm (Windows)."""
+        for cand in (name, name + ".cmd", name + ".exe", name + ".ps1"):
+            p = shutil.which(cand)
+            if p:
+                return p
+        npm = Path(os.path.expandvars(r"%APPDATA%\npm"))
+        for ext in (".cmd", ".exe", ".ps1"):
+            c = npm / (name + ext)
+            if c.exists():
+                return str(c)
+        return None
+
+    def _agent_command(self, d: Path) -> tuple[str, str]:
+        """Devuelve (linea PowerShell, etiqueta) para ejecutar el agente."""
+        provider = self.provider.get()
+        model = self.agent_model.get().strip()
+        auto = bool(self.agent_auto.get())
+        override = self.agent_cmd.get().strip()
+        parts = self._retrace_command_parts()
+        message = (
+            "Lee el archivo retrace/TASK.md de este proyecto y ejecutalo por completo. "
+            "Trabaja sin pedir confirmacion, usa las herramientas MCP retrace y no pares "
+            "hasta que 'make' compile game.elf."
+        )
+
+        if override:
+            prompt = message
+            cmd = override
+            cmd = cmd.replace("{task}", "retrace/TASK.md")
+            cmd = cmd.replace("{project}", str(d))
+            cmd = cmd.replace("{prompt}", prompt)
+            return cmd, "IA (comando propio)"
+
+        if provider == "Claude Code":
+            args = ["claude", "-p", "--output-format", "text"]
+            if auto:
+                args.append("--dangerously-skip-permissions")
+            args += ["--mcp-config", str(d / "retrace/claude_mcp.json"), "--strict-mcp-config"]
+            if model:
+                args += ["--model", model]
+            args.append(message)
+            return " ".join(self._ps_arg(a) for a in args), "Claude Code"
+
+        if provider == "Codex":
+            args = ["codex", "exec", "--skip-git-repo-check"]
+            if auto:
+                args.append("--dangerously-bypass-approvals-and-sandbox")
+            if parts:
+                args += [
+                    "-c", f'mcp_servers.retrace.command="{parts[0]}"',
+                    "-c", f"mcp_servers.retrace.args={json.dumps([str(p) for p in parts[1:]])}",
+                ]
+            if model:
+                args += ["-m", model]
+            args.append(message)
+            return " ".join(self._ps_arg(a) for a in args), "Codex"
+
+        # OpenCode (por defecto)
+        args = ["opencode", "run"]
+        if auto:
+            args.append("--auto")
+        if model:
+            args += ["--model", model]
+        args.append(message)
+        return " ".join(self._ps_arg(a) for a in args), "OpenCode"
+
+    def _write_agent_task(self, d: Path, iteration: int, last_error: str) -> Path:
+        rom = self.rom_path.get().strip()
+        source = d / "source"
+        task = f"""# TAREA: Port N64 -> PS2 automatico
+
+Eres un agente de porting. Trabaja SOLO, sin pedir confirmacion, hasta que el proyecto compile.
+
+## Datos
+- ROM N64: {rom}
+- Proyecto PS2: {d}
+- Codigo fuente: {source}
+- Iteracion: {iteration}
+- Entorno: PS2DEV/PS2SDK y `make` ya estan en el PATH de este proceso.
+
+## Objetivo obligatorio
+1. Analiza la ROM con las herramientas MCP del servidor `retrace`.
+2. Implementa el port real en `source/src/` (main.c, game_port.c, ...).
+3. Compila desde `source` con `make`.
+4. Itera hasta que `make` termine con exit 0 y exista `source/game.elf`.
+5. Guarda notas/evidencia en `retrace/` y `docs/`.
+
+## Herramientas MCP disponibles (servidor `retrace`)
+- retrace_probe
+- port_n64_to_ps2_readiness
+- retrace_install_tools
+- rom_inspect
+- rom_find_code_regions
+- mips_disassemble
+- generate_ps2_project / create_ps2_project
+- build_ps2
+- run_pcsx2
+
+## Reglas
+- No marcar el port como terminado si `make` falla o no existe `game.elf`.
+- No borres `source/Makefile` ni las rutas de PS2SDK; si necesitas cambiarlo, mantiene la compilacion.
+- Trabaja incremental: cambia poco, compila, corrige.
+- No descargues contenido con copyright; la ROM la aporta el usuario.
+"""
+        if last_error:
+            task += (
+                "\n## Error de compilacion anterior (ultimas lineas)\n"
+                "```\n" + last_error[-4000:] + "\n```\n"
+            )
+        p = d / "retrace/TASK.md"
+        p.write_text(task, encoding="utf-8")
+        return p
+
+    def step_port(self) -> bool:
+        """Bucle: agente IA escribe el port -> compila -> reintenta con el error."""
+        if not self.rom_path.get().strip():
+            self.set_status("Falta seleccionar la ROM N64.")
+            self.log("[error] Elige primero la ROM N64.")
+            return False
+        d = self.ensure_scaffold()
+        if not d:
+            return False
+        rom = Path(self.rom_path.get().strip())
+        if not rom.is_file():
+            self.log(f"[warn] La ROM no existe en disco: {rom}")
+
+        retrace = self.ensure_retrace()
+        parts = self._retrace_command_parts()
+        if not parts and retrace:
+            parts = [p.strip('"') for p in re.findall(r'"[^"]*"|\S+', retrace)]
+        self._write_agent_configs(d, parts)
+
+        if not self.agent_cmd.get().strip():
+            exe = {"OpenCode": "opencode", "Claude Code": "claude", "Codex": "codex"}.get(self.provider.get())
+            if exe and not self._which_any(exe):
+                self.log(f"[error] El CLI '{exe}' no esta instalado o no esta en el PATH.")
+                self.log(f"[info] Instalalo o elige otro proveedor: npm i -g @opencode/cli  ó  @anthropic-ai/claude-code  ó  @openai/codex")
+                self.set_status(f"Falta el CLI {exe}.")
+                return False
+
+        try:
+            iters = max(1, min(10, int(self.agent_iters.get().strip() or "3")))
+        except ValueError:
+            iters = 3
+
+        self.log(f"\n== PORT automatico: {iters} iteracion(es) con {self.provider.get()} ==")
+        last_error = ""
+        for i in range(1, iters + 1):
+            task = self._write_agent_task(d, i, last_error)
+            cmd, label = self._agent_command(d)
+            self.log(f"\n---- IA iteracion {i}/{iters}: {label} ----")
+            self.log(f"[info] Tarea: {task}")
+            self.run_cmd(f"IA {label} (iter {i}/{iters})", cmd, cwd=str(d), timeout=7200)
+            (d / f"retrace/logs/agent_iter{i}.log").write_text(self.log_snapshot(), encoding="utf-8")
+
+            self.log(f"\n---- Compilando tras iteracion {i} ----")
+            built = self.step_check()
+            (d / f"retrace/logs/build_iter{i}.log").write_text(self.log_snapshot(), encoding="utf-8")
+            if built:
+                self.log(f"[ok] PORT automatico conseguido en la iteracion {i}. game.elf listo.")
+                (d / "retrace/PORT_DONE.md").write_text(
+                    f"# Port automatico completado\n\n- Iteracion: {i}/{iters}\n- Agente: {self.provider.get()}\n"
+                    f"- Fecha: {datetime.now().isoformat(timespec='seconds')}\n- ELF: {d / 'source/game.elf'}\n",
+                    encoding="utf-8",
+                )
+                self.set_status("Port automatico OK: compila game.elf.")
+                return True
+
+            try:
+                last_error = (d / "retrace/logs/check.log").read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                last_error = "make fallo (sin log disponible)"
+            self.log(f"[warn] Iteracion {i}: no compila todavia. Reintentando con el error en TASK.md.")
+
+        self.log("[error] PORT automatico: se agotaron las iteraciones sin compilar.")
+        self.set_status("Port automatico: no compilo. Sube iteraciones o revisa el log/agente.")
+        return False
+
+    @staticmethod
+    def _ps2sdk_prepare_snippet() -> str:
+        return r"""
+# PS2SDK a veces trae Makefile.pref_sample / Makefile.eeglobal_sample
+if ($env:PS2SDK) {
+  $smp = Join-Path $env:PS2SDK 'samples'
+  if (Test-Path $smp) {
+    $pairs = @(
+      @('Makefile.pref_sample', 'Makefile.pref'),
+      @('Makefile.eeglobal_sample', 'Makefile.eeglobal')
+    )
+    foreach ($p in $pairs) {
+      $s = Join-Path $smp $p[0]; $t = Join-Path $smp $p[1]
+      if ((Test-Path $s) -and -not (Test-Path $t)) { Copy-Item $s $t -Force; Write-Host "PS2SDK: creado $($p[1])" }
+    }
+  }
+}
+"""
+
     def step_check(self):
         d = self.ensure_scaffold()
         if not d:
             return
         src = str(d / "source").replace("'", "''")
         cmd = f"""
+{self._ps2sdk_prepare_snippet()}
 $make = Get-Command make -ErrorAction SilentlyContinue
 if (-not $make) {{ $make = Get-Command mingw32-make -ErrorAction SilentlyContinue }}
-if (-not $make) {{ Write-Host 'Falta make/PS2SDK. Usa boton Instalar dependencias y reinicia la app.'; exit 1 }}
+if (-not $make) {{ Write-Host 'Falta make. Usa "Instalar dependencias" y reinicia la app.'; exit 1 }}
+if (-not $env:PS2SDK) {{ Write-Host 'Falta PS2SDK. Usa "Instalar dependencias" (descarga PS2DEV).'; exit 1 }}
+Write-Host "PS2SDK=$env:PS2SDK"
 cd '{src}'
-if ($env:PS2SDK) {{ Write-Host "PS2SDK=$env:PS2SDK" }} else {{ Write-Host 'PS2SDK no detectado (puede faltar).'; }}
 & $make.Source
+exit $LASTEXITCODE
 """
-        self.run_cmd("Check: compilar PS2", cmd)
-        (d / "retrace/logs/check.log").write_text(self.log_text.get("1.0", "end"), encoding="utf-8")
+        ok = self.run_cmd("Check: compilar PS2", cmd)
+        (d / "retrace/logs/check.log").write_text(self.log_snapshot(), encoding="utf-8")
+        return ok
 
     def step_ready(self):
         d = self.ensure_scaffold()
@@ -555,9 +1206,12 @@ if ($env:PS2SDK) {{ Write-Host "PS2SDK=$env:PS2SDK" }} else {{ Write-Host 'PS2SD
             return
         src = str(d / "source").replace("'", "''")
         cmd = f"""
+{self._ps2sdk_prepare_snippet()}
 $make = Get-Command make -ErrorAction SilentlyContinue
 if (-not $make) {{ $make = Get-Command mingw32-make -ErrorAction SilentlyContinue }}
-if (-not $make) {{ Write-Host 'Falta make/PS2SDK. Usa boton Instalar dependencias y reinicia la app.'; exit 1 }}
+if (-not $make) {{ Write-Host 'Falta make. Usa "Instalar dependencias" y reinicia la app.'; exit 1 }}
+if (-not $env:PS2SDK) {{ Write-Host 'Falta PS2SDK. Usa "Instalar dependencias" (descarga PS2DEV).'; exit 1 }}
+Write-Host "PS2SDK=$env:PS2SDK"
 cd '{src}'
 & $make.Source
 if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}
@@ -572,7 +1226,39 @@ if ($mkiso -and (Test-Path 'game.elf')) {{
 }} else {{
   Write-Host 'No hay mkisofs/genisoimage; se deja ELF compilado (sin ISO).'
 }}
+exit 0
 """
         ok = self.run_cmd("Ready: generar ISO/artefacto", cmd)
         if ok:
             self.set_status("Ready completado: revisa carpeta build/ (ELF/ISO) en el proyecto.")
+        return ok
+
+
+def main() -> int:
+    try:
+        app = CraftApp()
+        app.mainloop()
+        return 0
+    except Exception:
+        tb = traceback.format_exc()
+        log_path = Path(__file__).resolve().parent / "app-error.log"
+        try:
+            log_path.write_text(tb, encoding="utf-8")
+        except Exception:
+            pass
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror(
+                "Craft Anything - Error",
+                f"La app no pudo iniciar.\n\n{tb[-1500:]}\n\nDetalle completo: {log_path}",
+            )
+            root.destroy()
+        except Exception:
+            pass
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
